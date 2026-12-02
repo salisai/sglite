@@ -1,3 +1,5 @@
+# this code is for openai compatible api for 
+
 import sys 
 import time 
 import openai 
