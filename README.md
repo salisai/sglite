@@ -47,9 +47,9 @@ Weights are downloaded from Hugging Face on first run (~1 GB).
 
 ## Roadmap
 
-| version | idea | status |
+| version | idea | commit |
 |---|---|---|
-| v0 | naive: full recompute every token, hand-written Qwen2.5 | done |
+| v0 | naive: full recompute every token, hand-written Qwen2.5 | [`3a2e9aa`](https://github.com/salisai/sglite/commit/3a2e9aa) |
 | v1 | KV cache | |
 | v2 | only last-token logits, fused attention (SDPA), preallocated cache | |
 | v3 | CUDA graphs / `torch.compile` for decode | |
