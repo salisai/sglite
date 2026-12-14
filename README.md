@@ -1,10 +1,119 @@
 # sglite
-A minimal LLM inference engine, built from zero while following the From Zero SGLang course.
 
-## Goal
+A minimal LLM inference engine, built from first principles to learn how
+inference engines work. One model only: **Qwen2.5-0.5B-Instruct**.
 
-Understand how an inference engine works by building a small one: request handling, scheduling, KV cache, and an OpenAI-compatible API.
+Every version adds one idea, and every version is benchmarked with the same
+fixed workload so the improvements (and non-improvements) are visible.
 
-## Notes
+## Quick start
 
-Course notes and benchmark results are in `notes/`
+```bash
+uv sync                                                # torch, safetensors, tokenizers, huggingface_hub
+uv run python generate.py "What is a KV cache?"        # chat with the engine
+uv run --group check python -m bench.check_correctness # are we really computing Qwen2.5?
+uv run python -m bench.benchmark                       # full benchmark (GPU); add --quick on a laptop
+uv run --group plot python -m bench.compare --plot     # compare all versions
+```
+
+### Benchmark on a cloud GPU (Modal)
+
+```bash
+uvx modal setup                                 # once: log in to Modal
+uvx modal run scripts/modal_bench.py            # T4: correctness check + full suite + charts
+uvx modal run scripts/modal_bench.py --quick    # tiny smoke run
+SGLITE_GPU=L4 uvx modal run scripts/modal_bench.py
+```
+
+This runs `bench.check_correctness`, `bench.benchmark` and `bench.report` on the GPU,
+downloads the JSON, charts and correctness log into `bench/results/`, and
+adds a `Results` section for that version to this README
+(re-running the same version replaces only its own section).
+
+Weights are downloaded from Hugging Face on first run (~1 GB).
+
+## Benchmark protocol
+
+- Scenarios (fixed, never edited): `short` 64->128 tokens, `long_prompt` 1024->128,
+  `long_output` 64->512. Batch size 1, greedy, `ignore_eos` so every run does identical work.
+- 1 global warmup after loading, then per scenario 1 untimed warmup run of that exact
+  scenario followed by 3 timed runs; the median is reported (min and max are kept too).
+- Metrics: TTFT, TPOT, per-token ITL curve, decode/prefill tok/s, end-to-end time, peak GPU memory,
+  and a greedy output fingerprint to catch changes in results.
+- Results go to `bench/results/<version>_<device>.json` and are committed.
+  Only compare numbers from the same hardware. To re-run an old version on new hardware:
+  `git worktree add ../sglite-v0 v0` and run the benchmark there.
+- On GPUs without bf16 hardware (T4, V100) the engine runs in fp16; Ampere and newer use bf16.
+
+## Roadmap
+
+| version | idea | status |
+|---|---|---|
+| v0 | naive: full recompute every token, hand-written Qwen2.5 | done |
+| v1 | KV cache | |
+| v2 | only last-token logits, fused attention (SDPA), preallocated cache | |
+| v3 | CUDA graphs / `torch.compile` for decode | |
+| v4 | static batching (adds a throughput benchmark) | |
+| v5 | continuous batching + a scheduler | |
+| v6 | paged KV cache (page table) | |
+| v7 | prefix caching (radix tree) | |
+| v8 | chunked prefill | |
+| v9 | OpenAI-compatible HTTP server | |
+
+Notes for each version are in `notes/` (`notes/v0.md` first).
+
+## Results
+
+Each version gets its own section below; older sections and images are never overwritten.
+
+### v0 on tesla-t4
+
+**What the numbers say**
+
+- **Correct:** in fp16 the logits are bit-for-bit identical to Hugging Face `transformers`
+  (eager attention), and the greedy tokens match.
+- **In v0, every decode step is a full prefill.** In `long_prompt`, the first prefill of 1024
+  tokens takes 110 ms (TTFT). Each later token then takes 127 to 153 ms, because the engine
+  pushes all 1024+ tokens through the model again. Decode drops to **7.5 tok/s**, 5x slower
+  than `short`, even though both scenarios generate the same 128 tokens.
+- **The ITL curve rises.** In `long_output`, the gap between tokens grows from about 26 ms to
+  56 ms as the sequence gets longer. It rises in steps (around token 320 and 450), probably
+  because the GPU switches matmul kernels at certain sequence lengths. The single 35 ms point
+  at the very start is a one-token blip, not the trend.
+- **Short sequences hide the cost.** `short` stays flat at about 27 ms: up to ~200 tokens, a
+  step is limited by fixed overhead (about 24 x 10 small kernel launches issued from Python),
+  not by the number of tokens. Reading the weights takes only about 3 ms at the T4's
+  320 GB/s memory bandwidth, so most of the 27 ms is overhead.
+- **Memory grows with sequence length.** Peak memory is 1069 MB for `short` and 1629 MB for
+  `long_prompt`. Most of the extra is the `[T, 151936]` logits tensor, computed for every
+  position when only the last one is used.
+- **Runs are stable.** After the per-scenario warmup, the three timed runs of each scenario
+  are within 1.5% of each other in end-to-end time.
+
+**Expected from v1 (KV cache):** a flat ITL curve whose height doesn't depend on prompt
+length, so `long_prompt` decode speed should come close to `short`.
+
+<!-- bench:v0_tesla-t4 start -->
+_Generated by `scripts/modal_bench.py`; re-running v0 replaces this block._
+
+![v0 benchmark overview on tesla-t4](bench/results/v0_tesla-t4_overview.png)
+
+**Hardware:** Tesla T4 · float16 · torch 2.15.0+cu132 · CUDA 13.2 · commit `1819e43` (dirty) · 2026-12-14T19:21:26+00:00  
+**Model:** Qwen/Qwen2.5-0.5B-Instruct · 494M params · 942 MB of weights · load 4.0 s  
+**Correctness:** **PASS** vs Hugging Face `transformers`: `logits   max |diff| = 0.00e+00  (tolerance 0.5 for torch.float16)`; `greedy   32 tokens identical: True`
+
+#### v0: all metrics (median, min–max over 3 timed runs, after 1 warmup run per scenario)
+
+| scenario | prompt → output | TTFT ms | TPOT ms | decode tok/s | prefill tok/s | output tok/s | e2e s | ITL first → last ms | peak MB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `short` | 64 → 128 | 26.7 <sub>(26.0–27.0)</sub> | 26.59 <sub>(26.51–26.76)</sub> | 37.6 <sub>(37.4–37.7)</sub> | 2397 | 37.6 | 3.40 <sub>(3.39–3.42)</sub> | 26.69 → 26.75 | 1069 |
+| `long_prompt` | 1024 → 128 | 109.8 <sub>(108.8–110.9)</sub> | 133.99 <sub>(133.51–134.29)</sub> | 7.5 <sub>(7.4–7.5)</sub> | 9328 | 7.5 | 17.13 <sub>(17.06–17.17)</sub> | 127.23 → 152.82 | 1629 |
+| `long_output` | 64 → 512 | 28.3 <sub>(26.8–35.6)</sub> | 33.72 <sub>(33.59–34.08)</sub> | 29.7 <sub>(29.3–29.8)</sub> | 2262 | 29.7 | 17.27 <sub>(17.19–17.44)</sub> | 35.32 → 56.41 | 1292 |
+
+#### Output fingerprint (greedy, 64 tokens)
+
+> **Prompt:** Explain what a large language model is in three sentences.  
+> **v0:** A large language model is a type of artificial intelligence that can generate human-like text, including written and spoken language. These models are designed to understand and generate human language, and they are often used in fields such as natural language processing, machine translation, and chatbots. Large language models can be trained on vast amounts of
+
+![ITL per token, versions up to v0, on tesla-t4](bench/results/v0_tesla-t4_versions.png)
+<!-- bench:v0_tesla-t4 end -->
