@@ -463,3 +463,5 @@ While latency measures how fast individual requests or tokens move, throughput m
 Pushing concurrency higher can inflate raw Throughput, yet if latency blows past SLA thresholds across the board, that speed isn't usable in practice. That is why inference engineering increasingly favors Goodput over raw Throughput.
 
 ![](./assets/benchmarks.png)
+
+
