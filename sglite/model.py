@@ -98,6 +98,33 @@ def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.T
     return x * cos + rotated * sin
 
 
+class KVCache: 
+    """
+    Keys/Values of all past tokens, one pair per layer. 
+    Its shape: [B, KV, T_so_far, Hd] (eg. KV 2 here in our model)
+    """
+    def __init__(self, num_layers: int):
+        self.k: list[torch.Tensor | None] = [None] * num_layers 
+        self.v: list[torch.Tensor | None] = [None] * num_layers #24 slots one for each decoder layer
+
+    def update(self, layer_idx: int, k: torch.Tensor, v: torch.Tensor):
+        if self.k[layer_idx] is None: 
+            # just store k and v 
+            self.k[layer_idx] = k 
+            self.v[layer_idx] = v
+        else: 
+            self.k[layer_idx] = torch.cat([self.k[layer_idx], k], dim=2)
+            self.v[layer_idx] = torch.cat([self.v[layer_idx], v], dim=2) 
+            #eg [1, 2, 4, 64] + new([1, 2, 1, 64]) -> [1, 2, 5, 64]
+
+        return self.k[layer_idx], self.v[layer_idx]
+
+    @property 
+    def seq_len(self) -> int: 
+        return 0 if self.k[0] is None else self.k[0].shape[2]
+
+
+
 class Attention(nn.Module):
     """Causal self-attention with Grouped-Query Attention (GQA).
 
@@ -119,7 +146,14 @@ class Attention(nn.Module):
         self.v_proj = nn.Linear(D, self.n_kv_heads * Hd, bias=True)
         self.o_proj = nn.Linear(self.n_heads * Hd, D, bias=False)
 
-    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, 
+        x: torch.Tensor, 
+        cos: torch.Tensor, 
+        sin: torch.Tensor, 
+        cache: KVCache | None = None, #keep no cache behviour
+        layer_idx: int = 0,
+    ) -> torch.Tensor:
         B, T, _ = x.shape
         # 1. project and split into heads: [B, T, heads*Hd] -> [B, heads, T, Hd]
         q = self.q_proj(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
@@ -130,15 +164,22 @@ class Attention(nn.Module):
         q = apply_rope(q, cos, sin)
         k = apply_rope(k, cos, sin)
 
+        if cache is not None: 
+            k, v = cache.update(layer_idx, k, v)
+
         # 3. GQA: copy each kv head so there is one per query head.
-        k = k.repeat_interleave(self.n_rep, dim=1)  # [B, H, T, Hd]
+        k = k.repeat_interleave(self.n_rep, dim=1)  
         v = v.repeat_interleave(self.n_rep, dim=1)
 
         # 4. scaled dot-product attention, written out by hand.
-        scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)  # [B, H, T, T]
-        # Causal mask: token t may only look at tokens 0..t.
-        future = torch.triu(torch.ones(T, T, dtype=torch.bool, device=x.device), diagonal=1)
+        scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)  
+        
+        S = k.shape[2] #total keys 
+        P = S - T #already cached 
+
+        future = torch.triu(torch.ones(T, S, dtype=torch.bool, device=x.device), diagonal=P + 1)
         scores = scores.masked_fill(future, float("-inf"))
+
         probs = torch.softmax(scores.float(), dim=-1).to(q.dtype)
         out = probs @ v  # [B, H, T, Hd]
 
@@ -172,8 +213,15 @@ class DecoderLayer(nn.Module):
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.mlp = MLP(cfg)
 
-    def forward(self, h: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-        h = h + self.self_attn(self.input_layernorm(h), cos, sin)
+    def forward(
+        self, 
+        h: torch.Tensor, 
+        cos: torch.Tensor, 
+        sin: torch.Tensor,
+        cache: KVCache | None = None, 
+        layer_idx: int = 0 
+    ) -> torch.Tensor:
+        h = h + self.self_attn(self.input_layernorm(h), cos, sin, cache, layer_idx)
         h = h + self.mlp(self.post_attention_layernorm(h))
         return h
 
@@ -194,7 +242,7 @@ class Qwen2ForCausalLM(nn.Module):
         self.model = Qwen2Model(cfg)
         self.lm_head = nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False)
 
-    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+    def forward(self, input_ids: torch.Tensor, cache: KVCache | None = None) -> torch.Tensor:
         """input_ids [B, T] -> logits [B, T, V] for *every* position.
 
         v0 note: the engine only needs the logits of the last position, but we
@@ -202,12 +250,15 @@ class Qwen2ForCausalLM(nn.Module):
         floats). Kept on purpose -- it is one of the things to fix later.
         """
         B, T = input_ids.shape
-        positions = torch.arange(T, device=input_ids.device)
+        past = cache.seq_len if cache is not None else 0 
+
+        positions = torch.arange(past, past + T, device=input_ids.device)
         cos, sin = rope_cos_sin(positions, self.cfg.head_dim, self.cfg.rope_theta, self.lm_head.weight.dtype)
 
         h = self.model.embed_tokens(input_ids)  # [B, T, D]
-        for layer in self.model.layers:
-            h = layer(h, cos, sin)
+        for i, layer in enumerate(self.model.layers):
+            h = layer(h, cos, sin, cache, i)
+
         h = self.model.norm(h)
         return self.lm_head(h)  # [B, T, V]
 

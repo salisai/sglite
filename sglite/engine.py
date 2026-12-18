@@ -26,7 +26,8 @@ import torch
 from huggingface_hub import snapshot_download
 from tokenizers import Tokenizer
 
-from .model import Qwen2ForCausalLM, load_model
+# for our case
+from .model import Qwen2ForCausalLM, load_model, KVCache
 
 DEFAULT_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 DEFAULT_SYSTEM = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant."
@@ -124,15 +125,17 @@ class Engine:
 
         # prompt -> tensor
         ids = torch.tensor([prompt_ids], dtype=torch.long, device=self.device)  # [1, T]
-        
+        cache = KVCache(self.model.cfg.num_hidden_layers)
+
         for _ in range(params.max_tokens):
-            logits = self.model(ids)  # [1, T, V]: full recompute, every step
+            logits = self.model(ids, cache)  # [1, T, V]: full recompute, every step, which is expensive for longer context
+
             next_id = sample(logits[0, -1], params, generator)
             yield next_id
             
             if next_id in self.eos_ids and not params.ignore_eos:
                 return
-            ids = torch.cat([ids, torch.tensor([[next_id]], device=self.device)], dim=1)
+            ids = torch.tensor([[next_id]], device=self.device)
 
 
     def generate_text(self, prompt: str, params: SamplingParams) -> str:
