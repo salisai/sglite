@@ -242,7 +242,7 @@ class Qwen2ForCausalLM(nn.Module):
         self.model = Qwen2Model(cfg)
         self.lm_head = nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False)
 
-    def forward(self, input_ids: torch.Tensor, cache: KVCache | None = None) -> torch.Tensor:
+    def forward(self, input_ids: torch.Tensor, cache: KVCache | None = None, last_only: bool = False) -> torch.Tensor:
         """input_ids [B, T] -> logits [B, T, V] for *every* position.
 
         v0 note: the engine only needs the logits of the last position, but we
@@ -259,8 +259,12 @@ class Qwen2ForCausalLM(nn.Module):
         for i, layer in enumerate(self.model.layers):
             h = layer(h, cos, sin, cache, i)
 
+        if last_only: 
+            h = h[:, -1:] # [B, T, D] -> [B. 1, D]
+
+
         h = self.model.norm(h)
-        return self.lm_head(h)  # [B, T, V]
+        return self.lm_head(h)  # [B, T, V] or [B, 1, V]
 
 
 
