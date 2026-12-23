@@ -97,30 +97,37 @@ def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.T
     return x * cos + rotated * sin
 
 
-class KVCache: 
+class KVCache:
     """
-    Keys/Values of all past tokens, one pair per layer. 
-    Its shape: [B, KV, T_so_far, Hd] (eg. KV 2 here in our model)
+    Keys/values of all past tokens, in memory reserved once up front.
+    Shape of k and v: [layers, B, KV, max_len, Hd]. Slots 0..seq_len-1 are filled.
     """
-    def __init__(self, num_layers: int):
-        self.k: list[torch.Tensor | None] = [None] * num_layers 
-        self.v: list[torch.Tensor | None] = [None] * num_layers #24 slots one for each decoder layer
+    def __init__(self, cfg: Qwen2Config, max_len: int, device, dtype, batch_size: int = 1):
+        shape = (cfg.num_hidden_layers, batch_size, cfg.num_key_value_heads, max_len, cfg.head_dim)
+        
+        self.k = torch.empty(shape, device=device, dtype=dtype)
+        self.v = torch.empty(shape, device=device, dtype=dtype)
+        self.max_len = max_len
+        self.seq_len = 0
 
     def update(self, layer_idx: int, k: torch.Tensor, v: torch.Tensor):
-        if self.k[layer_idx] is None: 
-            # just store k and v 
-            self.k[layer_idx] = k 
-            self.v[layer_idx] = v
-        else: 
-            self.k[layer_idx] = torch.cat([self.k[layer_idx], k], dim=2)
-            self.v[layer_idx] = torch.cat([self.v[layer_idx], v], dim=2) 
-            #eg [1, 2, 4, 64] + new([1, 2, 1, 64]) -> [1, 2, 5, 64]
+        start = self.seq_len
+        end = start + k.shape[2]
+        if end > self.max_len:
+            raise ValueError(f"KV cache is full: need {end} slots, have {self.max_len}")
 
-        return self.k[layer_idx], self.v[layer_idx]
+        # write only the new tokens
+        self.k[layer_idx, :, :, start:end] = k
+        self.v[layer_idx, :, :, start:end] = v
 
-    @property 
-    def seq_len(self) -> int: 
-        return 0 if self.k[0] is None else self.k[0].shape[2]
+        #only one token is written, no copying of previous tokens. no new allocation for the cache update. 
+
+        # return views of the filled part (no copy)
+        return self.k[layer_idx, :, :, :end], self.v[layer_idx, :, :, :end]
+
+    def advance(self, n: int) -> None:
+        """Call once per forward pass, after all layers have written."""
+        self.seq_len += n
 
 
 
@@ -260,6 +267,9 @@ class Qwen2ForCausalLM(nn.Module):
         h = self.model.embed_tokens(input_ids)  # [B, T, D]
         for i, layer in enumerate(self.model.layers):
             h = layer(h, cos, sin, cache, i)
+
+        if cache is not None: 
+            cache.advance(T)
 
         if last_only: 
             h = h[:, -1:] # [B, T, D] -> [B. 1, D]
