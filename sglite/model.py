@@ -19,7 +19,6 @@ Qwen2.5-0.5B in one picture:
 from __future__ import annotations
 
 import json
-import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -171,17 +170,20 @@ class Attention(nn.Module):
         k = k.repeat_interleave(self.n_rep, dim=1)  
         v = v.repeat_interleave(self.n_rep, dim=1)
 
-        # 4. scaled dot-product attention, written out by hand.
-        scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)  
-        
-        S = k.shape[2] #total keys 
+        # 4. fused scaled dot-product attention
+        S = k.shape[2]
         P = S - T #already cached 
 
-        future = torch.triu(torch.ones(T, S, dtype=torch.bool, device=x.device), diagonal=P + 1)
-        scores = scores.masked_fill(future, float("-inf"))
+        mask = None 
+        if T > 1 and P > 0: 
+            mask = torch.ones(T, S, dtype=torch.bool, device=x.device).tril(diagonal=P)
 
-        probs = torch.softmax(scores.float(), dim=-1).to(q.dtype)
-        out = probs @ v  # [B, H, T, Hd]
+        out = F.scaled_dot_product_attention(
+            q, k, v, 
+            attn_mask=mask, 
+            is_causal= (T > 1 and P == 0), #true for normal prefill
+        )
+        
 
         # 5. Merge heads back and mix them with the output projection.
         out = out.transpose(1, 2).reshape(B, T, self.n_heads * self.head_dim)
