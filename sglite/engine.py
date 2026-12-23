@@ -125,10 +125,10 @@ class Engine:
 
         # prompt -> tensor
         ids = torch.tensor([prompt_ids], dtype=torch.long, device=self.device)  # [1, T]
-        cache = KVCache(self.model.cfg.num_hidden_layers)
+        cache = KVCache(self.model.cfg, max_len=len(prompt_ids) + params.max_tokens, device=self.device, dtype=self.dtype)
 
         for _ in range(params.max_tokens):
-            logits = self.model(ids, cache)  # [1, T, V]: full recompute, every step, which is expensive for longer context
+            logits = self.model(ids, cache, last_only=True)  # [1, 1, V]: full recompute, every step, which is expensive for longer context
 
             next_id = sample(logits[0, -1], params, generator)
             yield next_id
