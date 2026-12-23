@@ -1,0 +1,14 @@
+
+Fetching 7 files:   0%|          | 0/7 [00:00<?, ?it/s]
+Fetching 7 files: 100%|██████████| 7/7 [00:00<00:00, 761.95it/s]
+
+Loading weights:   0%|          | 0/290 [00:00<?, ?it/s]
+Loading weights:   0%|          | 1/290 [00:00<00:50,  5.77it/s]
+Loading weights:  96%|█████████▌| 279/290 [00:00<00:00, 1220.56it/s]
+Loading weights: 100%|██████████| 290/290 [00:00<00:00, 1026.98it/s]
+logits   max |diff| = 3.28e-01  (tolerance 0.5 for torch.float16)
+         top-1 agreement over 45 positions = 100.0%
+greedy   32 tokens identical: True
+         ours  : 'The capital of France is Paris. \n\nParis is the largest city in France and the capital of the country. It is located on the left bank of the Se'
+
+PASS
